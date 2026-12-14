@@ -4,6 +4,8 @@ go 1.26.0
 
 replace github.com/hashicorp/raft => ./third_party/hashicorp_raft_v1.7.3
 
+replace github.com/glycerine/yogadb => /home/jaten/go/src/github.com/glycerine/yogadb
+
 require (
 	github.com/ajroetker/go-highway v0.0.12
 	github.com/akrylysov/pogreb v0.10.2
