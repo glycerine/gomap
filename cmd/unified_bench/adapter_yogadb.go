@@ -22,6 +22,7 @@ var (
 	_ kvstore.Syncer                  = (*YogaDBWrapper)(nil)
 	_ kvstore.Compactor               = (*YogaDBWrapper)(nil)
 	_ kvstore.RangeDeleteModeReporter = (*YogaDBWrapper)(nil)
+	_ kvstore.WorkerDB                = (*YogaDBWrapper)(nil)
 	_ kvstore.Batch                   = (*YogaDBBatch)(nil)
 	_ kvstore.BatchRangeDeleter       = (*YogaDBBatch)(nil)
 	_ kvstore.Iterator                = (*YogaDBIterator)(nil)
@@ -35,15 +36,29 @@ var (
 // and uses it for the whole benchmark: every point operation, batch and
 // iterator goes through it.
 //
-// The exceptions are random_write_parallel with -write-workers above 1,
-// random_read_parallel and random_read_parallel_acquire_snapshot: their
-// worker goroutines call the one kvstore.DB, which has no way to carry a
-// session per worker. Each worker would need its own session; these tests
-// are not set up for YogaDB (YOGADB_SESSION_DEBUG=1 reports the misuse).
+// The tests that run worker goroutines (random_write_parallel with
+// -write-workers above 1, random_read_parallel) give each worker its own
+// wrapper, with its own session, over the same database: ForWorker
+// (kvstore.WorkerDB), which the worker calls when it starts, and closes
+// when it is done.
 type YogaDBWrapper struct {
 	db     *yogadb.FlexDB
 	sess   *yogadb.SessionPerGoro
 	noSync bool
+	// worker: made by ForWorker. Its Close closes its session and leaves
+	// the database open.
+	worker bool
+}
+
+// ForWorker returns a wrapper for the goroutine that calls it: the same
+// database through a session of that goroutine's own.
+func (w *YogaDBWrapper) ForWorker() (kvstore.DB, error) {
+	return &YogaDBWrapper{
+		db:     w.db,
+		sess:   w.db.NewSessionPerGoro(),
+		noSync: w.noSync,
+		worker: true,
+	}, nil
 }
 
 func NewYogaDB(dir string) (kvstore.DB, error) {
@@ -76,7 +91,9 @@ func (w *YogaDBWrapper) Close() error {
 	}
 	err := w.sess.Close()
 	w.sess = nil
-	w.db.Close()
+	if !w.worker {
+		w.db.Close()
+	}
 	w.db = nil
 	return err
 }

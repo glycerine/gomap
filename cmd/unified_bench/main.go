@@ -2704,6 +2704,22 @@ func treeDBPerfMetricsEmpty(m treeDBPerfMetrics) bool {
 		m.LeafPinsTotalAfter == 0
 }
 
+// workerDB returns the handle that the calling worker goroutine uses for
+// db, and what lets it go when the worker is done: db itself for most
+// engines, the goroutine's own handle for an engine that has one per
+// goroutine (kvstore.WorkerDB).
+func workerDB(db kvstore.DB) (kvstore.DB, func(), error) {
+	per, ok := db.(kvstore.WorkerDB)
+	if !ok {
+		return db, func() {}, nil
+	}
+	wdb, err := per.ForWorker()
+	if err != nil {
+		return nil, nil, err
+	}
+	return wdb, func() { _ = wdb.Close() }, nil
+}
+
 func (p *periodicCheckpoint) Add(db kvstore.DB, opsDelta int, bytesDelta int64) error {
 	if p == nil {
 		return nil
@@ -3902,6 +3918,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				wg.Add(1)
 				go func(n int, seqBase uint64, rng *rand.Rand) {
 					defer wg.Done()
+					// This goroutine's own handle, where the engine has one
+					// per goroutine: every call below goes through it.
+					db, release, err := workerDB(db)
+					if err != nil {
+						if stop.CompareAndSwap(false, true) {
+							select {
+							case errCh <- fmt.Errorf("random_write_parallel: %w", err):
+							default:
+							}
+						}
+						return
+					}
+					defer release()
 					var k [maxBenchKeyBytes]byte
 					var valBuf []byte
 					if valSrc.unique && cfg.ValueSize > 0 {
@@ -4545,10 +4574,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("random_read_parallel: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
-			snapshotter, hasSnapshotter := db.(kvstore.ReadSnapshotter)
-			appendGetter, hasAppendGetter := db.(interface {
-				GetAppend(key, dst []byte) ([]byte, error)
-			})
 			baseSeed := testSeed(cfg.SeedUsed, "random_read_parallel")
 			var snapshotAcquireCalls atomic.Uint64
 			var snapshotAcquireNanos atomic.Uint64
@@ -4557,7 +4582,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var totalHits atomic.Uint64
 			var totalMisses atomic.Uint64
 
-			runWorker := func(workerRng *rand.Rand, stop *atomic.Bool) error {
+			// db is the handle of the goroutine that runs the worker
+			// (workerDB): the shared one, or its own.
+			runWorker := func(db kvstore.DB, workerRng *rand.Rand, stop *atomic.Bool) error {
+				snapshotter, hasSnapshotter := db.(kvstore.ReadSnapshotter)
+				appendGetter, hasAppendGetter := db.(interface {
+					GetAppend(key, dst []byte) ([]byte, error)
+				})
 				getter := interface {
 					Get(key []byte) ([]byte, error)
 				}(db)
@@ -4651,7 +4682,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			start := time.Now()
 			if workers == 1 {
-				if err := runWorker(rng, nil); err != nil {
+				if err := runWorker(db, rng, nil); err != nil {
 					return 0, fmt.Errorf("random_read_parallel: %w", err)
 				}
 				recordSnapshotPerf("random_read_parallel", db, treeDBSnapshotPerfMetrics{
@@ -4673,7 +4704,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				wg.Add(1)
 				go func(rng *rand.Rand) {
 					defer wg.Done()
-					if err := runWorker(rng, &stop); err != nil {
+					err := func() error {
+						wdb, release, err := workerDB(db)
+						if err != nil {
+							return err
+						}
+						defer release()
+						return runWorker(wdb, rng, &stop)
+					}()
+					if err != nil {
 						if stop.CompareAndSwap(false, true) {
 							select {
 							case errCh <- err:

@@ -66,6 +66,15 @@ type ReadSnapshotter interface {
 	AcquireReadSnapshot() (ReadSnapshot, error)
 }
 
+// WorkerDB is an optional capability for an engine whose handle belongs to
+// one goroutine (YogaDB: a session per goroutine). A benchmark that runs
+// worker goroutines calls ForWorker once in each of them, and that goroutine
+// then calls the DB it returns in place of the shared one. Closing the
+// returned DB lets go the worker's handle only: the database stays open.
+type WorkerDB interface {
+	ForWorker() (DB, error)
+}
+
 // Haser is an optional capability for checking existence without retrieving values.
 type Haser interface {
 	Has(key []byte) (bool, error)

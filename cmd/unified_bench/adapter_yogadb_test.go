@@ -4,9 +4,12 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
 
+	"github.com/glycerine/yogadb"
 	"github.com/snissn/gomap/kvstore"
 )
 
@@ -483,3 +486,111 @@ func TestProfileYogaDBNoSyncPropagation(t *testing.T) {
 		})
 	}
 }
+
+// Worker goroutines each get their own wrapper, and so their own session,
+// from ForWorker (kvstore.WorkerDB), as the *_parallel tests do through
+// workerDB. With yogadb's SessionDebug on, a session called from a
+// goroutine other than the one that made it panics.
+func TestYogaDBWorkerHandles(t *testing.T) {
+	old := yogadb.SessionDebug
+	yogadb.SessionDebug = true
+	t.Cleanup(func() { yogadb.SessionDebug = old })
+
+	w := yogadbBenchOpen(t, t.TempDir(), true, false)
+	const workers, perWorker = 8, 200
+	val := bytes.Repeat([]byte("v"), 100)
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			errs <- func() error {
+				db, release, err := workerDB(w)
+				if err != nil {
+					return err
+				}
+				defer release()
+				if db == kvstore.DB(w) {
+					return fmt.Errorf("worker %d was given the shared wrapper", g)
+				}
+				for i := 0; i < perWorker; i++ {
+					key := []byte(fmt.Sprintf("w%02d-%04d", g, i))
+					if err := db.Set(key, val); err != nil {
+						return err
+					}
+					got, err := db.Get(key)
+					if err != nil || !bytes.Equal(got, val) {
+						return fmt.Errorf("worker %d read back %q: %d bytes, err %v", g, key, len(got), err)
+					}
+				}
+				// What a worker's periodic checkpoint does.
+				if cp, ok := db.(interface{ Checkpoint() error }); ok {
+					if err := cp.Checkpoint(); err != nil {
+						return err
+					}
+				}
+				b, err := db.(kvstore.Batcher).NewBatch()
+				if err != nil {
+					return err
+				}
+				if err := b.Set([]byte(fmt.Sprintf("w%02d-batch", g)), val); err != nil {
+					return err
+				}
+				if err := b.Commit(); err != nil {
+					return err
+				}
+				return b.Close()
+			}()
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The workers closed their handles; the database is still open, and
+	// the opener's wrapper reads what they wrote.
+	for g := 0; g < workers; g++ {
+		for _, key := range []string{fmt.Sprintf("w%02d-%04d", g, perWorker-1), fmt.Sprintf("w%02d-batch", g)} {
+			got, err := w.Get([]byte(key))
+			if err != nil || !bytes.Equal(got, val) {
+				t.Fatalf("after the workers, %q: %d bytes, err %v", key, len(got), err)
+			}
+		}
+	}
+
+	// A worker's handle closes its session only, and closing it twice is
+	// not a second close of the database.
+	h, err := w.ForWorker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("closing a worker's handle: %v", err)
+	}
+	if got, err := w.Get([]byte("w00-0000")); err != nil || !bytes.Equal(got, val) {
+		t.Fatalf("after a worker's handle closed: %d bytes, err %v", len(got), err)
+	}
+}
+
+// An engine with no handle per goroutine: workerDB gives the DB back.
+func TestWorkerDBSharedEngine(t *testing.T) {
+	var db kvstore.DB = sharedOnlyDB{}
+	got, release, err := workerDB(db)
+	if err != nil || got != db {
+		t.Fatalf("workerDB: %v, %v; want the same DB", got, err)
+	}
+	release()
+}
+
+type sharedOnlyDB struct{}
+
+func (sharedOnlyDB) Name() string                   { return "shared" }
+func (sharedOnlyDB) Close() error                   { panic("workerDB closed a shared DB") }
+func (sharedOnlyDB) Get(key []byte) ([]byte, error) { return nil, nil }
+func (sharedOnlyDB) Set(key, value []byte) error    { return nil }
+func (sharedOnlyDB) Delete(key []byte) error        { return nil }
